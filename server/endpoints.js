@@ -308,7 +308,9 @@ router.get('/removeFromBanlist', (req, res) => {
         serverConfig.webserver.banlist = [];
     }
 
-    const banIndex = serverConfig.webserver.banlist.findIndex(ban => ban[0] === ipAddress);
+    // Exact entry first, otherwise the entry whose range covers the given IP
+    let banIndex = serverConfig.webserver.banlist.findIndex(ban => ban[0] === ipAddress);
+    if (banIndex === -1) banIndex = serverConfig.webserver.banlist.findIndex(ban => helpers.ipMatchesBan(ipAddress, ban[0]));
 
     if (banIndex === -1) {
         return res.status(404).json({ success: false, message: 'IP address not found in banlist.' });
