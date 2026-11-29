@@ -59,13 +59,44 @@ function authenticateWithXdrd(client, salt, password) {
 
 const cleanIp = (ip) => String(ip || '').replace(/\s+/g, '').replace(/^::ffff:/, '').split('%')[0];
 
-// All IPs from x-forwarded-for (or the socket), normalized
-function getClientIps(req) {
-  const raw = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '';
-  return raw.split(',').map(cleanIp).filter(Boolean);
+// Proxies allowed to set x-forwarded-for: loopback (frp tunnel, cloudflared, local nginx), LAN, and Cloudflare.
+// Cloudflare ranges from https://www.cloudflare.com/ips/
+const trustedProxies = new net.BlockList();
+[
+  '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16',
+  '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18',
+  '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17',
+  '162.158.0.0/15', '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+].forEach((cidr) => { const [a, b] = cidr.split('/'); trustedProxies.addSubnet(a, +b, 'ipv4'); });
+[
+  '::1/128', 'fc00::/7', 'fe80::/10',
+  '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32',
+  '2a06:98c0::/29', '2c0f:f248::/32',
+].forEach((cidr) => { const [a, b] = cidr.split('/'); trustedProxies.addSubnet(a, +b, 'ipv6'); });
+
+function isTrustedProxy(ip) {
+  const family = net.isIP(ip);
+  return !!family && trustedProxies.check(ip, family === 6 ? 'ipv6' : 'ipv4');
 }
 
-const getClientIp = (req) => getClientIps(req)[0];
+// The connection's address chain, client side first: x-forwarded-for plus the socket peer.
+// x-forwarded-for is only believed when the peer is a trusted proxy; anyone else could have written it.
+function getClientIps(req) {
+  const peer = cleanIp(req.socket?.remoteAddress);
+  const forwarded = req.headers['x-forwarded-for'];
+  if (!forwarded || !isTrustedProxy(peer)) return [peer].filter(Boolean);
+  return [...String(forwarded).split(',').map(cleanIp), peer].filter(Boolean);
+}
+
+// The real client: the rightmost address not belonging to a trusted proxy. Entries left of it are
+// client-supplied and can be faked. A chain of only trusted hops is a LAN client, so take the first.
+function getClientIp(req) {
+  const ips = getClientIps(req);
+  for (let i = ips.length - 1; i >= 0; i--) {
+    if (!isTrustedProxy(ips[i])) return ips[i];
+  }
+  return ips[0];
+}
 
 // Who is connecting, from the request
 function getClient(req) {
@@ -79,11 +110,39 @@ function getClient(req) {
   };
 }
 
-// Returns the matching ban entry. Any IP in the proxy chain matches, and an entry may hold several comma-separated IPs
+// Prefix length a plain IPv6 ban covers: ISPs hand each customer a /64 and privacy addresses rotate inside it
+const IPV6_BAN_PREFIX = 64;
+
+// Builds a BlockList for one ban value: an IP, a CIDR range, or several of those comma-separated.
+// net.BlockList compares parsed addresses, so case, zero compression and leading zeros don't matter.
+function banBlockList(value) {
+  const list = new net.BlockList();
+  for (const part of String(value || '').split(',')) {
+    const [addr, bits] = cleanIp(part.replace(/[\[\]]/g, '')).split('/');
+    const family = net.isIP(addr);
+    if (!family) continue;
+    const type = family === 6 ? 'ipv6' : 'ipv4';
+    const prefix = bits !== undefined ? parseInt(bits, 10) : (family === 6 ? IPV6_BAN_PREFIX : 32);
+    if (Number.isNaN(prefix)) continue;
+    list.addSubnet(addr, Math.min(prefix, family === 6 ? 128 : 32), type);
+  }
+  return list;
+}
+
+// True if the IP falls inside the ban value
+function ipMatchesBan(ip, banValue) {
+  const addr = cleanIp(ip);
+  const family = net.isIP(addr);
+  if (!family) return false;
+  return banBlockList(banValue).check(addr, family === 6 ? 'ipv6' : 'ipv4');
+}
+
+const banValue = (entry) => (Array.isArray(entry) ? entry[0] : entry);
+
+// Returns the matching ban entry. Any IP in the proxy chain matches
 function isBanned(req) {
   const ips = getClientIps(req);
-  return (serverConfig.webserver.banlist || []).find(entry =>
-    String(Array.isArray(entry) ? entry[0] : entry).split(',').some(ip => ips.includes(cleanIp(ip))));
+  return (serverConfig.webserver.banlist || []).find(entry => ips.some(ip => ipMatchesBan(ip, banValue(entry))));
 }
 
 function fetchIpInfo(ip, timeoutMs = 1500) {
@@ -265,20 +324,20 @@ function resolveDataBuffer(data, wss, rdsWss) {
     };
 }
 
+// Kicks every connected client inside the given IP, CIDR range or comma-separated list (IPv6 covers the /64)
 function kickClient(ipAddress) {
-  // Find the entry in connectedClients associated with the provided IP address
-  const targetClient = storage.connectedUsers.find(client => client.ip === ipAddress);
-  if (targetClient && targetClient.instance) {
-    // Send a termination message to the client
-    targetClient.instance.send('KICK');
-    
-    // Close the WebSocket connection after a short delay to allow the client to receive the message
-    setTimeout(() => {
-      targetClient.instance.close();
-      consoleCmd.logInfo(`Web client kicked (${ipAddress})`);
-    }, 500);
-  } else {
+  const targets = storage.connectedUsers.filter(client => client.instance && ipMatchesBan(client.ip, ipAddress));
+  if (!targets.length) {
     consoleCmd.logInfo(`Kicking client ${ipAddress} failed. No suitable client found.`);
+    return;
+  }
+  for (const target of targets) {
+    // Send a termination message, then close after a short delay so the client receives it
+    target.instance.send('KICK');
+    setTimeout(() => {
+      target.instance.close();
+      consoleCmd.logInfo(`Web client kicked (${target.ip})`);
+    }, 500);
   }
 }
 
@@ -343,7 +402,7 @@ function createAntispam(ws, clientIp, lengthCommands, endpointName, maxPayloadSi
     if (recentCommands.length >= 8) {
       consoleCmd.logWarn(`User \x1b[90m${clientIp}\x1b[0m is spamming with rapid commands. Connection will be terminated and user will be banned.`);
 
-      if (!serverConfig.webserver.banlist.some(banEntry => banEntry[0] === clientIp)) {
+      if (!serverConfig.webserver.banlist.some(banEntry => ipMatchesBan(clientIp, banValue(banEntry)))) {
         serverConfig.webserver.banlist.push([clientIp, 'Unknown', Date.now(), '[Auto ban] Spam']);
         consoleCmd.logInfo(`User \x1b[90m${clientIp}\x1b[0m has been added to the banlist due to extreme spam.`);
         configSave();
@@ -379,5 +438,5 @@ const escapeHtml = (unsafe) => {
 
 
 module.exports = {
-  authenticateWithXdrd, parseMarkdown, handleConnect, removeMarkdown, formatUptime, resolveDataBuffer, kickClient, checkIPv6Support, checkLatency, createAntispam, getClient, getClientIp, isBanned, isBannedAS, escapeHtml
+  authenticateWithXdrd, parseMarkdown, handleConnect, removeMarkdown, formatUptime, resolveDataBuffer, kickClient, checkIPv6Support, checkLatency, createAntispam, getClient, getClientIp, isBanned, isBannedAS, ipMatchesBan, escapeHtml
 }
